@@ -180,7 +180,14 @@ impl Render {
         let gain = f32::from_bits(self.shared.gain.load(Ordering::Relaxed));
         let mut peak = 0f32;
         for sample in out.iter_mut() {
-            *sample = (*sample * gain).clamp(-1., 1.);
+            let v = *sample * gain;
+            let a = v.abs();
+            let y = if a > 0.80 {
+                (0.80 + 0.16 * ((a - 0.80) / 0.16).tanh()).copysign(v)
+            } else {
+                v
+            };
+            *sample = y.clamp(-1., 1.);
             peak = peak.max(sample.abs());
         }
         raise_peak(&self.shared.out_peak, peak);

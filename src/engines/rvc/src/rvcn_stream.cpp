@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -324,6 +325,42 @@ void butterworth4(Biquad f[2], bool high, double hz) {
   }
 }
 
+// RBJ peaking EQ biquad at sample rate `sr` (coefficients only: state is kept).
+void peaking_eq(Biquad& f, double sr, double hz, double q, double gain_db) {
+  if (sr <= 0.0 || hz <= 0.0 || hz >= 0.45 * sr || q <= 0.0 || std::fabs(gain_db) < 1e-6) {
+    f.b0 = 1.0;
+    f.b1 = 0.0;
+    f.b2 = 0.0;
+    f.a1 = 0.0;
+    f.a2 = 0.0;
+    return;
+  }
+  const double a = std::pow(10.0, gain_db / 40.0);
+  const double w0 = 2.0 * 3.14159265358979323846 * hz / sr;
+  const double cs = std::cos(w0), sn = std::sin(w0);
+  const double alpha = sn / (2.0 * q);
+  const double a0 = 1.0 + alpha / a;
+  f.b0 = (1.0 + alpha * a) / a0;
+  f.b1 = (-2.0 * cs) / a0;
+  f.b2 = (1.0 - alpha * a) / a0;
+  f.a1 = (-2.0 * cs) / a0;
+  f.a2 = (1.0 - alpha / a) / a0;
+}
+
+// Transparent C1 soft-knee limiter: exact below 0.80 (-1.94 dBFS), asymptotically approaches 0.96 (-0.35 dBFS).
+void soft_limit(float* x, size_t n) {
+  constexpr double kKnee = 0.80;
+  constexpr double kHead = 0.16;
+  for (size_t i = 0; i < n; ++i) {
+    const double v = double(x[i]);
+    const double a = std::fabs(v);
+    if (a > kKnee) {
+      const double y = kKnee + kHead * std::tanh((a - kKnee) / kHead);
+      x[i] = float(v < 0.0 ? -y : y);
+    }
+  }
+}
+
 // ---------------------------------------------------------------- the stream
 struct rvcn_stream {
   struct Mark {
@@ -363,6 +400,10 @@ struct rvcn_stream {
   float level_db = -120.f;
   double env_in = 0, env_out = 0, gain = 1;  // level match: smoothed powers, the gain at the end of the last piece
   bool env_fresh = true;
+  // output clarity mastering (presence lift + gentle de-esser + soft limiter) and smooth gate attack
+  bool opt_dsp = true;
+  Biquad out_pres, out_deess;
+  int reopen_fade = 0;
   ~rvcn_stream() {
     if (be.self && be.destroy) be.destroy(be.self);
   }
@@ -423,6 +464,7 @@ void clear_state(rvcn_stream* s) {
   s->rs_in_acc = 0;
   s->flushed = false;
   for (int i = 0; i < 2; ++i) s->hp[i].z1 = s->hp[i].z2 = s->lp[i].z1 = s->lp[i].z2 = 0;
+  s->out_pres.z1 = s->out_pres.z2 = s->out_deess.z1 = s->out_deess.z2 = 0;
   s->hold_left = 0;
   s->converting = true;  // the backend has just been reset
   s->gated = 0;
@@ -562,6 +604,7 @@ int run_chunk(rvcn_stream* s) {
     }
     return skip_chunk(s, t0, tm);
   }
+  bool reopened = false;
   if (!s->converting) {
     // chunks were skipped: the window holds the audio of that time, the backend's own history does not
     const int r = s->be.resume ? s->be.resume(s->be.self, err, sizeof err) : s->be.reset(s->be.self, err, sizeof err);
@@ -571,6 +614,7 @@ int run_chunk(rvcn_stream* s) {
     }
     s->converting = true;
     s->env_fresh = true;
+    reopened = true;
   }
   const int r = s->be.process_window(s->be.self, s->win.data(), s->model_out.data(), tm, err, sizeof err);
   if (r != RVCN_OK) {
@@ -590,6 +634,18 @@ int run_chunk(rvcn_stream* s) {
   std::memcpy(s->carry.data(), al + chunk, sizeof(float) * size_t(xf));
   if (s->nz.level_match && s->nz.level_match_rate < 1.f) match_level(s, s->win.data() + (W - size_t(s->tail16)), out);
   else s->gain = 1;
+  if (s->opt_dsp) {
+    if (reopened) {
+      s->out_pres.z1 = s->out_pres.z2 = s->out_deess.z1 = s->out_deess.z2 = 0;
+      for (int i = 0; i < s->reopen_fade; ++i) {
+        const double ph = 3.14159265358979323846 * (double(i) + 0.5) / double(s->reopen_fade);
+        out[i] = float(double(out[i]) * 0.5 * (1.0 - std::cos(ph)));
+      }
+    }
+    s->out_pres.run(out, size_t(chunk));
+    s->out_deess.run(out, size_t(chunk));
+    soft_limit(out, size_t(chunk));
+  }
   return emit_chunk(s, t0, tm);
 }
 
@@ -838,8 +894,12 @@ int rvcn_stream_create(const rvcn_stream_config* c, rvcn_stream** out) {
     s->conv.assign(size_t(s->chunk), 0.f);
     rvcn_noise_config_init(&s->nz);
     s->tail16 = tail_ms * 16;
-    // 0.2 s, and never shorter than the tail that is still to come out when the level drops
-    s->hold_chunks = (std::max(200, crossfade_ms + sola_ms) + chunk_ms - 1) / chunk_ms;
+    // 0.32 s hold to avoid clipping soft Mandarin phrase tails, and smooth 12 ms reopen attack
+    s->hold_chunks = (std::max(320, crossfade_ms + sola_ms) + chunk_ms - 1) / chunk_ms;
+    s->opt_dsp = std::getenv("RVCN_DISABLE_OPT_DSP") == nullptr;
+    peaking_eq(s->out_pres, double(b.sample_rate), 3200.0, 0.9, 2.5);
+    peaking_eq(s->out_deess, double(b.sample_rate), 7500.0, 1.4, -2.5);
+    s->reopen_fade = std::min(s->chunk, 12 * per_ms);
     s->marks.reserve(64);
     rvcn_stream_info& i = s->info;
     i.backend = c->backend;

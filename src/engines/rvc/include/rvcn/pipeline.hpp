@@ -29,6 +29,8 @@
 //
 // Everything is allocated at construction; process_*() performs no dynamic allocation.
 #pragma once
+#include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include "astraf0.hpp"
@@ -303,9 +305,38 @@ class Pipeline {
     mixer.reset_voicing();
   }
 
+  // Removes isolated 1-frame F0 glitches, 1-frame unvoiced dropouts, and single-frame octave spikes
+  // while preserving monotonic pitch glides (e.g. Mandarin tones). Performs zero heap allocations.
+  static void smooth_f0_hz(double* f, int n) {
+    if (!f || n < 3) return;
+    if (std::getenv("RVCN_DISABLE_OPT_DSP")) return;
+    constexpr int kMaxBuf = 2048;
+    const int m = std::min(n, kMaxBuf);
+    double tmp[kMaxBuf];
+    std::memcpy(tmp, f, sizeof(double) * size_t(m));
+    for (int i = 1; i + 1 < m; ++i) {
+      const double a = tmp[i - 1], b = tmp[i], c = tmp[i + 1];
+      if (b > 0.0 && a <= 0.0 && c <= 0.0) {
+        f[i] = 0.0;
+      } else if (b <= 0.0 && a > 0.0 && c > 0.0) {
+        const double r = a > c ? a / c : c / a;
+        if (r < 1.26) f[i] = 0.5 * (a + c);
+      }
+    }
+    std::memcpy(tmp, f, sizeof(double) * size_t(m));
+    for (int i = 1; i + 1 < m; ++i) {
+      const double a = tmp[i - 1], b = tmp[i], c = tmp[i + 1];
+      if (a > 0.0 && b > 0.0 && c > 0.0) {
+        const double lo = std::min(a, c), hi = std::max(a, c);
+        f[i] = b < lo ? lo : (b > hi ? hi : b);
+      }
+    }
+  }
+
   // Official get_f0_rmvpe post-processing + get_f0_post (coarse pitch), in the same precision:
   // interpolation and shift in fp64, mel quantisation in fp32.  f (Hz, 0 = unvoiced) is modified in place.
   static void post_f0(double* f, int n, double pitch_semitones, int32_t* pitch_out, float* pitchf_out) {
+    smooth_f0_hz(f, n);
     // np.interp over the unvoiced indices (edge values held outside the voiced range)
     int prev = -1;
     for (int i = 0; i < n; ++i) {

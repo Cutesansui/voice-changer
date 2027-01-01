@@ -17,6 +17,7 @@
 // stream with the same key copies them into its graph instead of reading the files again; the compiled graph, and so
 // the output and the speed of the conversion, are the same as without the kept parts.
 // Clean-room.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,7 +32,8 @@ namespace {
 using namespace rvcn;
 
 struct DirectmlBackend {
-  ThreadPool pool{1};
+  ThreadPool pool;
+  explicit DirectmlBackend(int threads) : pool(std::max(1, threads)) {}
   std::unique_ptr<dml::Device> dev;
   std::unique_ptr<dml::DmlSinglePipeline> sp;
   std::unique_ptr<dml::Runner> runner, runner_h, runner_c;  // runner_h / runner_c: index form only
@@ -118,7 +120,8 @@ extern "C" int rvcn_directml_create(const rvcn_backend_params* p, rvcn_backend_i
     const double t0 = dml::qpc_ms();
     dml::Tune::gemm_hubert = true;
     dml::Tune::gemm_synth = false;
-    auto b = std::make_unique<DirectmlBackend>();
+    const int cpu_threads = std::max(1, std::min(p->threads > 0 ? int(p->threads) : 4, 8));
+    auto b = std::make_unique<DirectmlBackend>(cpu_threads);
     PipelineOptions po;
     po.window_samples = p->window_samples;
     po.block_samples = p->block_samples;
@@ -238,8 +241,8 @@ extern "C" int rvcn_directml_create(const rvcn_backend_params* p, rvcn_backend_i
     out->samples_per_frame = sp.sr / 100;
     out->speaker_needs_rebuild = 1;
     out->build_ms = dml::qpc_ms() - t0;
-    std::snprintf(out->description, sizeof out->description, "directml (%s) %s gemm-hubert fp32%s%s",
-                  b->dev->adapter_name.c_str(), with_index ? (sp.has_f0 ? "3-graphs+cpu-index" : "2-graphs+cpu-index") : "single-graph record-once", sp.astra ? " astraf0=fp32(cpu)" : "", p->precision == RVCN_PRECISION_FP16 ? " (fp16 requested: not offered by this form, running fp32)" : "");
+    std::snprintf(out->description, sizeof out->description, "directml (%s) %s gemm-hubert fp32%s cpu-t=%d opt-dsp%s",
+                  b->dev->adapter_name.c_str(), with_index ? (sp.has_f0 ? "3-graphs+cpu-index" : "2-graphs+cpu-index") : "single-graph record-once", sp.astra ? " astraf0=fp32(cpu)" : "", cpu_threads, p->precision == RVCN_PRECISION_FP16 ? " (fp16 requested: not offered by this form, running fp32)" : "");
     out->process_window = d_process;
     out->reset = d_reset;
     out->set_pitch = d_set_pitch;

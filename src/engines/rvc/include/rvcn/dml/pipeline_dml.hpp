@@ -691,6 +691,7 @@ class DmlSinglePipeline {
     if (rmvpe_) rmvpe_->compute_mel(window + (opt.window_samples - f0_samples));
     if (astra_) {
       astra_->infer(window, f0_hz_.data());
+      Pipeline::smooth_f0_hz(f0_hz_.data(), int(f0_hz_.size()));
       for (size_t i = 0; i < f0_in_.size(); ++i) f0_in_[i] = float(f0_hz_[i]);
     }
     if (!rnd) {
