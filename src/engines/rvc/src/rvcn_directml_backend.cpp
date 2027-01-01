@@ -241,7 +241,7 @@ extern "C" int rvcn_directml_create(const rvcn_backend_params* p, rvcn_backend_i
     out->samples_per_frame = sp.sr / 100;
     out->speaker_needs_rebuild = 1;
     out->build_ms = dml::qpc_ms() - t0;
-    std::snprintf(out->description, sizeof out->description, "directml (%s) %s gemm-hubert fp32%s cpu-t=%d opt-dsp%s",
+    std::snprintf(out->description, sizeof out->description, "directml (%s) %s gemm-hubert fp32%s cpu-t=%d opt-vad-dsp%s",
                   b->dev->adapter_name.c_str(), with_index ? (sp.has_f0 ? "3-graphs+cpu-index" : "2-graphs+cpu-index") : "single-graph record-once", sp.astra ? " astraf0=fp32(cpu)" : "", cpu_threads, p->precision == RVCN_PRECISION_FP16 ? " (fp16 requested: not offered by this form, running fp32)" : "");
     out->process_window = d_process;
     out->reset = d_reset;

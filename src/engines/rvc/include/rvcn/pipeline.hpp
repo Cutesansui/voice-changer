@@ -331,6 +331,21 @@ class Pipeline {
         f[i] = b < lo ? lo : (b > hi ? hi : b);
       }
     }
+    // Pass 3: reject sudden half-octave vocal-fry drops or double-octave spikes vs local voiced median
+    std::memcpy(tmp, f, sizeof(double) * size_t(m));
+    double win[9];
+    for (int i = 0; i < m; ++i) {
+      if (tmp[i] <= 0.0) continue;
+      int cnt = 0;
+      for (int j = std::max(0, i - 4); j <= std::min(m - 1, i + 4); ++j) {
+        if (tmp[j] > 0.0) win[cnt++] = tmp[j];
+      }
+      if (cnt >= 4) {
+        std::sort(win, win + cnt);
+        const double med = win[cnt / 2];
+        if (tmp[i] < med * 0.62 || tmp[i] > med * 1.62) f[i] = med;
+      }
+    }
   }
 
   // Official get_f0_rmvpe post-processing + get_f0_post (coarse pitch), in the same precision:

@@ -473,6 +473,56 @@ void clear_state(rvcn_stream* s) {
   s->gain = 1;
 }
 
+// Harmonic VAD at 16 kHz: distinguishes real vocal-cord speech from breaths, sighs, coughs, and clicks.
+// Checks 20 ms subframes (10 ms hop) for above-threshold energy, low zero-crossing rate, and strong periodicity
+// over human vocal fundamental lags (80..444 Hz -> lags 36..200). Zero heap allocation.
+bool chunk_is_voiced_speech(const float* x, size_t n, float gate_db) {
+  if (n < 320) return true;
+  const double thresh_e = std::pow(10.0, double(gate_db) / 10.0);
+  const int need_frames = n >= 640 ? 2 : 1;
+  int voiced = 0;
+  for (size_t pos = 0; pos + 320 <= n; pos += 160) {
+    const float* s = x + pos;
+    double e = 0.0;
+    int zc = 0;
+    for (int i = 0; i < 320; ++i) {
+      e += double(s[i]) * double(s[i]);
+      if (i > 0 && ((s[i - 1] < 0.f) != (s[i] < 0.f))) ++zc;
+    }
+    if (e / 320.0 < thresh_e) continue;
+    const double zcr = double(zc) / 319.0;
+    if (zcr > 0.14) continue;  // breaths, hiss, and cough bursts have high ZCR
+    // Coarse-to-fine normalized autocorrelation peak over 80..444 Hz (lags 36..180)
+    double best_r = 0.0;
+    int best_lag = 36;
+    auto corr_at = [&](int lag) -> double {
+      const int len = 320 - lag;
+      double num = 0.0, ea = 0.0, eb = 0.0;
+      for (int i = 0; i < len; ++i) {
+        const double a = double(s[i]), b = double(s[i + lag]);
+        num += a * b;
+        ea += a * a;
+        eb += b * b;
+      }
+      const double den = std::sqrt(ea * eb);
+      return den > 1e-12 ? (num / den) : 0.0;
+    };
+    for (int lag = 36; lag <= 180; lag += 2) {
+      const double r = corr_at(lag);
+      if (r > best_r) {
+        best_r = r;
+        best_lag = lag;
+      }
+    }
+    if (best_lag > 36) best_r = std::max(best_r, corr_at(best_lag - 1));
+    if (best_lag < 180) best_r = std::max(best_r, corr_at(best_lag + 1));
+    if (best_r >= 0.62) {
+      if (++voiced >= need_frames) return true;
+    }
+  }
+  return false;
+}
+
 // Level of the collected chunk for the gate: the largest RMS of its 10 ms pieces, in dBFS.
 float chunk_level_db(const float* x, size_t n) {
   double top = 0;
@@ -587,10 +637,13 @@ int run_chunk(rvcn_stream* s) {
   s->fill = 0;
   char err[512] = "";
   double tm[4] = {0, 0, 0, 0};
-  // the gate: open while the level is at the threshold or above, and hold_chunks chunks longer
+  // the gate: with opt_dsp enabled, require harmonic vocal-cord periodicity to trigger/refresh hold,
+  // blocking loud standalone inhales, sighs, coughs, and clicks while preserving mid-word consonants.
   bool open = true;
   if (s->nz.gate) {
-    if (s->level_db >= s->nz.gate_db) s->hold_left = s->hold_chunks;
+    const bool above = s->level_db >= s->nz.gate_db;
+    const bool trigger = above && (!s->opt_dsp || chunk_is_voiced_speech(s->blk.data(), B, s->nz.gate_db));
+    if (trigger) s->hold_left = s->hold_chunks;
     else if (s->hold_left > 0) --s->hold_left;
     else open = false;
   }

@@ -16,7 +16,7 @@ class AstraF0 {
   static constexpr float kThreshold = 0.06f;  // official default
   // The estimator reaches down to 32.7 Hz and follows mains hum (50 / 60 Hz) in the pauses of the speech; an estimate
   // below this counts as unvoiced.
-  static constexpr double kFloorHz = 65.0;
+  static constexpr double kFloorHz = 80.0;
   int samples = 0, frames = 0;  // frames = samples / 160 + 1
 
   // true: the checkpoint holds an AstraF0 network (an RMVPE file has other names)
